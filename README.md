@@ -2,140 +2,141 @@
 
 ## Abstract
 
-This file contains the documentation of the process to complete the assignment for the _"IoT Algorithms and Services"_ course of _"Sapienza Università di Roma"_.
+Documentation of the individual assignment for the *"IoT Algorithms and Services"* course at *Sapienza Università di Roma*.
 
-The file contains all the requested points or at least the one i have been able to complete.
+It covers the requested requirements and the parts completed so far.
+
+## Repository Structure
+
+- `iot_individual_ass_pio/` — Main PlatformIO / ESP-IDF project (`heltec_wifi_lora_32_V3`).
+- `iot_individual_ass/` — Earlier ESP-IDF project version (with an auxiliary UART library).
+- `energy_evaluation/` — PlatformIO / Arduino sketch (`esp32s3_cam_n16r8`) for INA219 current and voltage measurements.
+- `Generator/` — Python script (`generator.py`) that generates the sinusoidal test signal.
+- `assets/` — Screenshots and hardware setup photo referenced in this document.
 
 ## Assumptions
 
-The whole measuring was effettuated taking as input signal a $50Hz$ sinusoid.
+All measurements were performed using a 50 Hz sinusoidal input signal.
 
 ## Assignment
 
 ### Maximum Sampling Frequency
 
-#### Clock and vTaskDelay
+#### Clock and `vTaskDelay`
 
-During some experiments I found out that esp32 clock rate is setted to _10ms_. This fact implies that if `vTaskDelay()` is used to set the frequency, then it is impossible to sample faster then _1/0.01 Hz_ (_100Hz_).
+The ESP32-S3 FreeRTOS tick rate is configured to 100 Hz (`CONFIG_FREERTOS_HZ=100`), which corresponds to a 10 ms tick period. When `vTaskDelay()` is used to control sampling intervals, it is therefore impossible to sample faster than:
 
-It is possible to set clock rate down to 1ms, but the board will consume more energy, other options examined proved to be better.
+$$\frac{1}{0.01\,\text{s}} = 100\,\text{Hz}$$
 
-In fact setting `vTaskDelay(pdMS_to_ticks(1))` will end up triggering the watchdog because the clock can not schedule faster the _10ms_.
+The tick period can be lowered to 1 ms (1000 Hz), but that increases power consumption, and the other approaches tested proved better. Calling `vTaskDelay(pdMS_TO_TICKS(1))` at a 10 ms tick rate rounds down to `0` ticks, so the task cannot block for 1 ms and ends up triggering the watchdog.
 
-#### Faster without DMA
+#### Faster Sampling Without DMA
 
-Another sampling mode is to not use `vTaskDelay()` but `esp_rom_delay_us(delayus)`, this will allow us to achieve delays in the order of microseconds, enhancing the highest possible sampling frequency to:
+Replacing `vTaskDelay()` with `esp_rom_delay_us(delay_us)` allows delays on the order of microseconds, raising the theoretical upper bound to:
 
-$$1/10^{-6} Hz = 1000000 Hz$$
+$$\frac{1}{10^{-6}\,\text{s}} = 1\,000\,000\,\text{Hz}$$
 
-But this limit is only theorical because a single ADC read, performed using `adc_oneshot()` takes aproximately $54 \mu s$
+In practice, this limit is constrained by the ADC conversion time: a single `adc_oneshot_read()` call takes approximately 54 µs. Including a 1 µs delay, the theoretical maximum frequency becomes:
 
-So computing again the theorethical max frequency we get:
+$$\frac{1}{10^{-6}\,\text{s} + 54 \times 10^{-6}\,\text{s}} \approx 18\,181.82\,\text{Hz}$$
 
-$$1/{10^{-6} s + 54 * 10^{-6} s} = 18181.82 Hz$$
+Without the extra delay, `vFastSampler` measured 18,470 samples in 1,000,005 µs (18,469.91 Hz, averaging 54 µs per read):
 
-This result can be measured:
+![adc_oneshot_read test](assets/test_adc_oneshot.png)
 
-![adc_oneshot test](assets/test_adc_oneshot.png)
+### Optimal Frequency
 
-### Optimal frequency
+The **FFT** is computed in a dedicated *FFT Task* (`vFFTTask`) on the samples collected by the *Sampler Task* (`vAdaptiveAnalogSamplerTask`).
 
-The code computes the __FFT__ over the samples passed from the _Sampler Task_ in a dedicated task, _FFT Task_.
+In `DEMO` mode, the *FFT Task* is created at startup and waits for a notification from the *Sampler Task*. Right after each sampling window completes, it runs the FFT to find the dominant frequency (maximum power) and the highest frequency component above threshold (`highest_freq`).
 
-_FFT Task_ is initializated when the board starts up and awaits for a notify from the _Sampler Task_. The __FFT__ is computed immediately after the _Sampler Task_ finishes its work and returns the frequency with more power and the highest one.
+The sampling frequency is then updated as:
 
-Finally the frequency is set:
+$$\text{adaptive\_sampling\_freq} = \text{highest\_freq} \times 5.0$$
 
-$$adaptive\_sampling\_freq = highest\_freq * 5.0$$
+clamped between `MIN_SAMPLE_RATE` (50 Hz) and `MAX_SAMPLE_RATE` (20,000 Hz), to avoid aliasing and preserve good signal reconstruction.
 
-to prevent data loss and to get a good reconstruction of the signal.
+![FFT Task screenshot](assets/FFT_task_screen.png)
 
-![FFT Task Screenshot](assets/FFT_task_screen.png)
+*Note: screenshot taken from an earlier revision before aggregation was moved into a dedicated task.*
 
-### Window aggregation
+### Window Aggregation
 
-Samples are submitted either to the _FFT Task_ and the _Aggregator Task_.
+Collected samples are passed to both the *FFT Task* (via task notification) and the *Aggregator Task* (`vAggregatorTask`, via queue).
 
-The _Aggregator Task_ computes the average of the samples over a window of $1024$ samples.
+The *Aggregator Task* computes the average over a window of `NUM_SAMPLES = 1024` samples and forwards the result to the *MQTT Task* (`vMQTTPublishTask`), which publishes it to **AWS IoT Core** over Wi-Fi (MQTT over TLS, port 8883, topic `esp32/data`).
 
-Finally data is passed to the _MQTT Task_ which goal is to transmit data to the __AWS IoT Core MQTT__ through Wi-Fi.
+### MQTT Payload
 
-### MQTT
+Each transmitted `aggregated_data_t` record contains:
 
-Aggregated data transmitted contains:
-
-1. `average`: the average value of the window.
-2. `execution_time`: total time passed to sample the whole window.
-3. `sampled_freq`: the sample frequency of the window.
-4. `sample_number`: number of samples contained in the window.
+1. `average`: average sample value over the window.
+2. `execution_time`: total time taken to sample the window, in microseconds (µs).
+3. `sampled_freq`: effective sampling frequency of the window, in Hz.
+4. `sample_number`: number of samples in the window (`1024`).
 
 ## Evaluations
 
-### Oversampling vs Adaptive
-
 ### Per-Window Execution Time
 
-Per window execution time is measured at sampling time.
+Per-window execution time is measured during sampling using `esp_timer_get_time()` (in microseconds). In the AWS IoT Core capture below, a 1,024-sample window sampled at 245.64 Hz took approximately 4.17 s.
 
 ### Data Volume
 
-Aggregating data and adaptive sampling reduce consistently data volume.
+Aggregating data and using adaptive sampling significantly reduce the transmitted data volume.
 
-![agg data struct](assets/agg_data_struct.png)
+![Aggregated data struct](assets/agg_data_struct.png)
 
-Data transmitted are contained in this struct that is transmitted between pseudo-costant time.
-
-The code starts the sampling task every $10\mu s$ but most of the time is used in sampling the window.
+The aggregated fields are grouped in `aggregated_data_t` and published at nearly constant intervals. Between consecutive windows the sampler pauses for 10 ms (`vTaskDelay(pdMS_TO_TICKS(10))`), so almost all of the cycle time is spent sampling.
 
 #### Example
 
-For a $50Hz$ signal the code will sample at $250Hz$.
+For a 50 Hz signal sampled at 250 Hz with `NUM_SAMPLES = 1024`:
 
-Assuming $N\_SAMPLES = 1024$:
+$$\text{sampling\_time} = \frac{1}{250\,\text{Hz}} \times 1024 = 4.096\,\text{s}$$
 
-$$ sampling\_time = (1 / 250)s * 1024 = 4.096$$
+With a raw struct size of 16 bytes (`3 × float` + `1 × int` = 128 bit):
 
-As we can calculate, the code will have an execution time of nearly $4s$, so:
+$$\text{bit\_rate}_{\text{agg}} = \frac{128\,\text{bit}}{4.096\,\text{s}} \approx 31.25\,\text{bit/s}$$
 
-$$ data\_struct = 128 bit$$
-$$ bit\_per\_s = 128 bit / 4 s = 32 bit/s$$
+Sending every individual 32-bit sample instead would require:
 
-Instead of sending every single sample ($32bit$) that would take:
+$$\text{bit\_rate}_{\text{raw}} = 32\,\text{bit} \times 250\,\text{s}^{-1} = 8\,000\,\text{bit/s}$$
 
-$$ {32bit*sample\_frequency} = 32bit * 250*{1/s} = 8000 {bit/s}$$
+So aggregating the struct sends roughly **0.4%** of the raw data volume (note: over MQTT the struct is serialized as JSON, so the actual wire payload is larger than the raw 16-byte struct).
 
-So aggregating data will make us send only $0.4\%$ of volume with respect to the original oversampling code.
-
-![MQTT Data](assets/MQTT_screen.png)
+![MQTT data on AWS IoT Core](assets/MQTT_screen.png)
 
 ### Energy Consumption
 
-I measured the consuption of the esp while sampling at $18kHz$.
+Current consumption was measured with an INA219 sensor (`energy_evaluation/`).
 
-![18k esp](assets/energy_cons_fast.png)
+Fast sampling (~18 kHz) drew an average current of **43.34 mA** (at 4.22 V bus voltage):
 
-Then if we look at the measuring of the adaptive sampler.
+![Fast sampler energy consumption](assets/energy_cons_fast.png)
 
-![adapt esp](assets/adaptive_cons.png)
+Adaptive sampling drew an average current of **38.87 mA** (at 4.88 V bus voltage):
 
-We can compute that:
+![Adaptive sampler energy consumption](assets/adaptive_cons.png)
 
-$$38.87mA / 43.34mA = 0.8968$$
+Comparing the average current:
 
-So the adaptive sampler will consume $10\%$ less then the fast sampler.
+$$\frac{38.87\,\text{mA}}{43.34\,\text{mA}} \approx 0.8969$$
 
-I wan't able to measure the energy consumption of the whole code due to the fact that the my INA was not properly soldered and the esp continue restarting itself instead of working because of the energy peaks the WiFi require.
+The adaptive sampler therefore draws about **10% less average current** than the fast sampler.
 
-![restarting esp](assets/restarting_esp.png)
+I was not able to measure the energy consumption of the full firmware (including Wi-Fi and MQTT) because the INA219 was not properly soldered, causing the ESP32-S3 to repeatedly reboot under Wi-Fi current spikes:
 
-## Struct
+![ESP32-S3 rebooting under Wi-Fi spikes](assets/restarting_esp.png)
 
-![struct](assets/struct.jpg)
+## Hardware Setup
+
+![Hardware setup](assets/struct.jpg)
+
+*Test bench with the Heltec WiFi LoRa 32 V3 (ESP32-S3) on the breadboard, the ESP32-S3 CAM board, and the INA219 current/voltage sensor.*
 
 ## Bonuses
 
 ### Different Signals
 
-Different signals with different frequencies should not affect the adaptive sampling.
-
-In fact if the signal is correctly oversampled in the beginning the FFT should be able to compute the maximum frequency and then set the sampling frequency with respect to the highest frequency.
+Signals with different frequencies should not affect the adaptive sampling behavior. As long as the signal is initially oversampled, the FFT identifies the highest frequency component and adjusts the sampling frequency accordingly.
